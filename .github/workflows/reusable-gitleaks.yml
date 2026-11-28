@@ -1,0 +1,127 @@
+name: Reusable Secret & Credential Scan
+
+on:
+  workflow_call:
+    inputs:
+      gitleaks-version:
+        description: "Gitleaks release version (without leading v)"
+        type: string
+        required: false
+        default: "8.30.1"
+      gitleaks-sha256:
+        description: "Expected SHA256 checksum for gitleaks_linux_x64.tar.gz"
+        type: string
+        required: false
+        default: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: Secret & Credential Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check forbidden secret files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            head_sha=$(git rev-parse HEAD)
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --quiet origin "$BEFORE_SHA" 2>/dev/null || true
+            fi
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              if [ "$BEFORE_SHA" = "$head_sha" ]; then
+                added=""
+              else
+                added=$(git diff --name-only --no-renames --diff-filter=A "${BEFORE_SHA}..HEAD")
+              fi
+            else
+              added=$(git ls-files)
+            fi
+          elif [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
+            git fetch --no-tags --quiet origin "$BASE_REF"
+            added=$(git diff --name-only --no-renames --diff-filter=A "origin/$BASE_REF...HEAD")
+          else
+            added=$(git ls-files)
+          fi
+
+          if [ -z "$added" ]; then
+            echo "No newly added files to inspect."
+            exit 0
+          fi
+
+          forbidden=$(printf '%s\n' "$added" | grep -E \
+            -e '(^|/)\.env$' \
+            -e '(^|/)\.env\.[A-Za-z0-9_-]+$' \
+            -e '\.pem$' \
+            -e '\.key$' \
+            -e '(^|/)id_(rsa|dsa|ecdsa|ed25519)$' \
+            | grep -Ev '\.example(\.[A-Za-z0-9]+)?$' || true)
+
+          if [ -n "$forbidden" ]; then
+            echo "::error::Forbidden secret/key files must never be committed:"
+            while IFS= read -r path; do
+              [ -n "$path" ] && echo "  $path"
+            done <<< "$forbidden"
+            exit 1
+          fi
+
+          echo "No forbidden secret/key paths added."
+
+      - name: Run Gitleaks secret scan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          GITLEAKS_VERSION: ${{ inputs.gitleaks-version }}
+          GITLEAKS_SHA256: ${{ inputs.gitleaks-sha256 }}
+        run: |
+          set -euo pipefail
+
+          curl -sSfL \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          printf '%s  /tmp/gitleaks.tar.gz\n' "$GITLEAKS_SHA256" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          rm -f /tmp/gitleaks.tar.gz
+          /tmp/gitleaks version
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            head_sha=$(git rev-parse HEAD)
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --quiet origin "$BEFORE_SHA" 2>/dev/null || true
+            fi
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              if [ "$BEFORE_SHA" = "$head_sha" ]; then
+                echo "No new commits in push range."
+                exit 0
+              fi
+              log_range="${BEFORE_SHA}..HEAD"
+            else
+              log_range="HEAD"
+            fi
+          elif [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
+            git fetch --no-tags --quiet origin "$BASE_REF"
+            base=$(git merge-base "origin/$BASE_REF" HEAD)
+            log_range="${base}..HEAD"
+          else
+            log_range="HEAD"
+          fi
+
+          gitleaks_args=(detect --log-opts "$log_range" --redact --verbose --no-banner)
+          if [ -f .gitleaks.toml ]; then
+            gitleaks_args+=(--config .gitleaks.toml)
+          fi
+
+          /tmp/gitleaks "${gitleaks_args[@]}"
