@@ -35,6 +35,11 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            echo "::error::reusable-gitleaks.yml must not be called from pull_request_target (it checks out base branch instead of PR commits)."
+            exit 1
+          fi
+
           if [ "$EVENT_NAME" = "push" ]; then
             head_sha=$(git rev-parse HEAD)
             if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
@@ -49,7 +54,7 @@ jobs:
             else
               added=$(git ls-files)
             fi
-          elif [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
             git fetch --no-tags --quiet origin "$BASE_REF"
             added=$(git diff --name-only --no-renames --diff-filter=A "origin/$BASE_REF...HEAD")
           else
@@ -67,7 +72,7 @@ jobs:
             -e '\.pem$' \
             -e '\.key$' \
             -e '(^|/)id_(rsa|dsa|ecdsa|ed25519)$' \
-            | grep -Ev '\.example(\.[A-Za-z0-9]+)?$' || true)
+            | grep -Ev '\.example$' || true)
 
           if [ -n "$forbidden" ]; then
             echo "::error::Forbidden secret/key files must never be committed:"
@@ -111,7 +116,7 @@ jobs:
             else
               log_range="HEAD"
             fi
-          elif [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
             git fetch --no-tags --quiet origin "$BASE_REF"
             base=$(git merge-base "origin/$BASE_REF" HEAD)
             log_range="${base}..HEAD"
